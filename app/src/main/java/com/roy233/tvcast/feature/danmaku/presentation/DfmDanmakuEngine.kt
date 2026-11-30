@@ -2,6 +2,7 @@ package com.roy233.tvcast.feature.danmaku.presentation
 
 import android.content.Context
 import android.graphics.Color
+import android.os.SystemClock
 import android.view.View
 import com.roy233.tvcast.core.diagnostics.LogHub
 import com.roy233.tvcast.feature.danmaku.domain.AiShieldLevel
@@ -51,7 +52,33 @@ class DfmDanmakuEngine(
     private var prepared = false
     private var dfmReady = false
     private var paused = false
-    private val pending = ArrayList<DanmakuItem>()
+    private val pending = ArrayDeque<DanmakuItem>()
+    private var drainScheduled = false
+    private val drainPending =
+        object : Runnable {
+            override fun run() {
+                drainScheduled = false
+                if (!prepared || !dfmReady || !settings.enabled) return
+                val started = SystemClock.uptimeMillis()
+                var processed = 0
+                while (
+                    pending.isNotEmpty() &&
+                        processed < MAX_BATCH &&
+                        SystemClock.uptimeMillis() - started < BATCH_BUDGET_MS
+                ) {
+                    addToView(pending.removeFirst())
+                    processed++
+                }
+                val elapsed = SystemClock.uptimeMillis() - started
+                if (elapsed > BATCH_BUDGET_MS) {
+                    LogHub.w(
+                        TAG,
+                        "submission batch items=$processed elapsed=${elapsed}ms pending=${pending.size}",
+                    )
+                }
+                schedulePending()
+            }
+        }
     private val drawingFinishedCount = AtomicLong()
     private val liveSubmittedCount = AtomicLong()
     private val liveShownCount = AtomicLong()
@@ -186,16 +213,20 @@ class DfmDanmakuEngine(
                 "dueNow=${filtered.count { it.progressMs <= now }} " +
                 diagnosticState(),
         )
-        if (!prepared || !dfmReady) {
-            pending += filtered
-            return
+        val accepted = filtered.take((MAX_PENDING - pending.size).coerceAtLeast(0))
+        accepted.forEach(pending::addLast)
+        if (accepted.size < filtered.size) {
+            LogHub.w(
+                TAG,
+                "submission overflow accepted=${accepted.size} dropped=${filtered.size - accepted.size}",
+            )
         }
-        filtered.forEach(::addToView)
+        schedulePending()
     }
 
     /** 替换当前分段（设置变化/seek 后重建）。 */
     override fun replaceSegment(items: List<DanmakuItem>, level: AiShieldLevel) {
-        pending.clear()
+        cancelPending()
         if (prepared) view.removeAllDanmakus(true)
         addSegment(items, level)
         if (prepared && dfmReady) {
@@ -221,6 +252,7 @@ class DfmDanmakuEngine(
         }
         if (newSettings.enabled != settings.enabled) {
             view.visibility = if (newSettings.enabled) View.VISIBLE else View.GONE
+            if (!newSettings.enabled) cancelPending()
         }
         settings = newSettings
     }
@@ -264,7 +296,7 @@ class DfmDanmakuEngine(
     /** 清空屏幕上的弹幕与等待队列。 */
     override fun clear() {
         LogHub.d(TAG, "clear before " + diagnosticState())
-        pending.clear()
+        cancelPending()
         if (prepared) view.removeAllDanmakus(true)
         submittedTotal.set(0)
         shownTotal.set(0)
@@ -314,14 +346,24 @@ class DfmDanmakuEngine(
             view.release()
             prepared = false
         }
-        pending.clear()
+        cancelPending()
     }
 
     private fun flushPending() {
-        if (pending.isEmpty()) return
-        val copy = pending.toList()
+        schedulePending()
+    }
+
+    private fun schedulePending() {
+        if (pending.isEmpty() || drainScheduled || !prepared || !dfmReady || !settings.enabled)
+            return
+        drainScheduled = true
+        view.postOnAnimation(drainPending)
+    }
+
+    private fun cancelPending() {
         pending.clear()
-        copy.forEach(::addToView)
+        view.removeCallbacks(drainPending)
+        drainScheduled = false
     }
 
     private fun addToView(item: DanmakuItem) {
@@ -395,5 +437,8 @@ class DfmDanmakuEngine(
         const val BASE_FONT_FACTOR = 0.8f
         const val MIN_FONT_PX = 12f
         const val STROKE_DP = 1.2f
+        const val MAX_BATCH = 16
+        const val BATCH_BUDGET_MS = 4L
+        const val MAX_PENDING = 512
     }
 }

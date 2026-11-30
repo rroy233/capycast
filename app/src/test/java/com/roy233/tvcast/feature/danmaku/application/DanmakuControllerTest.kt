@@ -29,7 +29,8 @@ class DanmakuControllerTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     private val renderer = RecordingRenderer()
     private val repository = LateSegmentRepository()
-    private val controller = DanmakuController(scope, renderer, MediaClock(), repository)
+    private val controller =
+        DanmakuController(scope, renderer, MediaClock(), repository, Dispatchers.Unconfined)
 
     @After
     fun tearDown() {
@@ -55,14 +56,61 @@ class DanmakuControllerTest {
         assertEquals(listOf("2/22/1"), renderer.rendered())
     }
 
+    @Test
+    fun `seeking within the loaded segment does not fetch it again`() = runBlocking {
+        controller.open(VIDEO_B, DURATION_MS, 0L)
+        val requests = repository.requests.toList()
+
+        controller.onSeek(10_000L)
+        controller.onSeek(20_000L)
+
+        assertEquals(requests, repository.requests)
+        assertEquals(listOf(10_000L, 20_000L), renderer.seeks.takeLast(2))
+    }
+
+    @Test
+    fun `late seek result cannot replace the latest target`() = runBlocking {
+        val late = LateSeekRepository()
+        val output = RecordingRenderer()
+        val subject = DanmakuController(scope, output, MediaClock(), late, Dispatchers.Unconfined)
+        subject.open(VIDEO_B, 1_500_000L, 0L)
+        subject.onSeek(360_000L)
+        subject.onSeek(720_000L)
+        val before = output.rendered().toList()
+
+        late.completeAll()
+
+        assertEquals(before, output.rendered())
+        assertEquals("2/22/3", before.last())
+    }
+
+    private class LateSeekRepository : DanmakuRepository {
+        private val pending = mutableListOf<Continuation<DmSegment>>()
+
+        override suspend fun view(content: VodDanmakuContent) =
+            DmViewInfo(state = 0, count = 0, segConfig = SEG_CONFIG, playerConfig = null)
+
+        override suspend fun segment(key: DanmakuSegmentKey): DmSegment {
+            if (key.index == 2) return suspendCoroutine { pending += it }
+            return segmentOf(key)
+        }
+
+        fun completeAll() {
+            pending.toList().forEach { it.resume(segmentOf(DanmakuSegmentKey(VIDEO_B, 2))) }
+            pending.clear()
+        }
+    }
+
     /** 模拟无法被取消的旧分段请求。 */
     private class LateSegmentRepository : DanmakuRepository {
         private var lateContinuation: Continuation<DmSegment>? = null
+        val requests = mutableListOf<DanmakuSegmentKey>()
 
         override suspend fun view(content: VodDanmakuContent): DmViewInfo =
             DmViewInfo(state = 0, count = 0, segConfig = SEG_CONFIG, playerConfig = null)
 
         override suspend fun segment(key: DanmakuSegmentKey): DmSegment {
+            requests += key
             if (key.content == VIDEO_A) {
                 return suspendCoroutine { continuation -> lateContinuation = continuation }
             }
@@ -128,7 +176,7 @@ class DanmakuControllerTest {
                     listOf(
                         DanmakuItem(
                             id = 0L,
-                            progressMs = 0,
+                            progressMs = (key.index - 1) * 360_000,
                             mode = SCROLL_MODE,
                             fontSize = 25,
                             color = 0xFFFFFF,

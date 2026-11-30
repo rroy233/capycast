@@ -30,7 +30,7 @@ class DanmakuApi(
     /** 在 IO 线程发起可取消的二进制请求。 */
     private suspend fun getBytes(url: String, purpose: String): ByteArray =
         withContext(Dispatchers.IO) {
-            http.getBytesCancellable(url, purpose, sessionReader.cookie())
+            http.getBytesCancellable(url, purpose, sessionReader.cookie(), MAX_RESPONSE_BYTES)
         }
 
     /**
@@ -40,7 +40,8 @@ class DanmakuApi(
      */
     override suspend fun fetchView(cid: Long): DmViewInfo {
         val url = "$BASE/x/v2/dm/web/view?type=1&oid=$cid"
-        return DanmakuProto.decodeView(getBytes(url, "danmaku-view"))
+        val bytes = getBytes(url, "danmaku-view")
+        return withContext(Dispatchers.Default) { DanmakuProto.decodeView(bytes) }
     }
 
     /**
@@ -56,13 +57,15 @@ class DanmakuApi(
         val pid = if (aid > 0) "&pid=$aid" else ""
         val web = "$BASE/x/v2/dm/web/seg.so?type=1&oid=$cid$pid&segment_index=$segmentIndex"
         return try {
-            DanmakuProto.decodeSegment(getBytes(web, "danmaku-seg"))
+            val bytes = getBytes(web, "danmaku-seg")
+            withContext(Dispatchers.Default) { DanmakuProto.decodeSegment(bytes) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (webFailure: Exception) {
             val app = "$BASE/x/v2/dm/list/seg.so?type=1&oid=$cid$pid&segment_index=$segmentIndex"
             try {
-                DanmakuProto.decodeSegment(getBytes(app, "danmaku-seg-app"))
+                val bytes = getBytes(app, "danmaku-seg-app")
+                withContext(Dispatchers.Default) { DanmakuProto.decodeSegment(bytes) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (appFailure: Exception) {
@@ -74,5 +77,6 @@ class DanmakuApi(
 
     private companion object {
         const val BASE = "https://api.bilibili.com"
+        const val MAX_RESPONSE_BYTES = 8L * 1024 * 1024
     }
 }

@@ -2,19 +2,25 @@ package com.roy233.tvcast.feature.danmaku.application
 
 import com.roy233.tvcast.core.diagnostics.LogHub
 import com.roy233.tvcast.core.diagnostics.PlaybackDiagnostics
+import com.roy233.tvcast.feature.danmaku.domain.AiShieldLevel
+import com.roy233.tvcast.feature.danmaku.domain.DanmakuAiShield
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuItem
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuRenderer
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuRepository
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuSegmentKey
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuSettings
+import com.roy233.tvcast.feature.danmaku.domain.DanmakuTimelinePolicy
 import com.roy233.tvcast.feature.danmaku.domain.MediaClock
 import com.roy233.tvcast.feature.danmaku.domain.VodDanmakuContent
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 弹幕会话控制器。
@@ -26,6 +32,7 @@ class DanmakuController(
     private val renderer: DanmakuRenderer,
     private val clock: MediaClock = MediaClock(),
     private val repository: DanmakuRepository,
+    private val processingDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
 
     /** 一次点播弹幕会话，持有其代次、内容身份与加载作业。 */
@@ -34,6 +41,7 @@ class DanmakuController(
         val content: VodDanmakuContent,
         var viewJob: Job? = null,
         var segmentJob: Job? = null,
+        var prefetchJob: Job? = null,
     )
 
     private var activeSession: VodDanmakuSession? = null
@@ -42,6 +50,9 @@ class DanmakuController(
     private var totalSegments = 0
     private var currentIndex = -1
     private var currentItems: List<DanmakuItem> = emptyList()
+    private var submittedThroughMs = -1L
+    private var windowRebuiltAtMs = 0L
+    private var requestGeneration = 0L
     private var settings = DanmakuSettings()
     private var bufferingJob: Job? = null
     private var loadingIndex = -1
@@ -77,6 +88,8 @@ class DanmakuController(
         activeSession = session
         currentIndex = -1
         currentItems = emptyList()
+        submittedThroughMs = -1L
+        requestGeneration++
         totalSegments = 0
         segmentSizeMs = DEFAULT_SEGMENT_MS
         loadingIndex = -1
@@ -103,7 +116,7 @@ class DanmakuController(
         publishDiagnostics()
         // DFM 必须在视频实际内容区完成布局后才可 prepare。这里不能抢先初始化，
         // 否则它会按全屏宽度计算滚动距离，随后内容区收窄会造成弹幕中途出屏。
-        loadView(session, lastPlayerPositionMs)
+        loadView(session)
     }
 
     /** 关闭会话并清空屏幕。 */
@@ -119,6 +132,8 @@ class DanmakuController(
         seekInProgress = false
         currentIndex = -1
         currentItems = emptyList()
+        submittedThroughMs = -1L
+        requestGeneration++
         renderer.clear()
         clock.reset()
     }
@@ -218,9 +233,9 @@ class DanmakuController(
         }
         val index = indexOf(lastPlayerPositionMs)
         when {
-            currentIndex < 0 -> loadSegment(index, replace = true)
-            index == currentIndex + 1 -> loadSegment(index, replace = false)
-            index == currentIndex -> Unit
+            currentIndex < 0 -> loadSegment(index)
+            index == currentIndex + 1 -> loadSegment(index)
+            index == currentIndex -> updateWindow(lastPlayerPositionMs)
             else ->
                 LogHub.d(
                     TAG,
@@ -252,7 +267,17 @@ class DanmakuController(
         renderer.seekTo(target)
         LogHub.d(TAG, "seek target=$target " + describe())
         publishDiagnostics()
-        loadSegment(indexOf(target), replace = true, force = true)
+        val index = indexOf(target)
+        if (index == currentIndex) {
+            if (loadingIndex != -1) {
+                requestGeneration++
+                activeSession?.segmentJob?.cancel()
+                loadingIndex = -1
+            }
+            rebuildWindow(target)
+        } else if (index != loadingIndex) {
+            loadSegment(index, force = true)
+        }
     }
 
     /** 应用显示设置；AI 档位变化时重建当前分段。 */
@@ -262,7 +287,15 @@ class DanmakuController(
         settings = newSettings
         renderer.applySettings(newSettings)
         if (aiChanged || enabledChanged) {
-            renderer.replaceSegment(currentItems, settings.aiShield)
+            if (!newSettings.enabled) {
+                requestGeneration++
+                activeSession?.segmentJob?.cancel()
+                activeSession?.prefetchJob?.cancel()
+                loadingIndex = -1
+                renderer.clear()
+            } else {
+                loadSegment(indexOf(lastPlayerPositionMs), force = true)
+            }
         }
     }
 
@@ -278,12 +311,14 @@ class DanmakuController(
         activeSession = null
         session.viewJob?.cancel()
         session.segmentJob?.cancel()
+        session.prefetchJob?.cancel()
         session.viewJob = null
         session.segmentJob = null
+        session.prefetchJob = null
         LogHub.i(TAG, "session retire ${sessionLabel(session)}")
     }
 
-    private fun loadView(session: VodDanmakuSession, positionMs: Long) {
+    private fun loadView(session: VodDanmakuSession) {
         session.viewJob?.cancel()
         val content = session.content
         session.viewJob = scope.launch {
@@ -316,73 +351,134 @@ class DanmakuController(
                 if (config.pageSizeMs > 0) segmentSizeMs = config.pageSizeMs
                 totalSegments = config.total
             }
-            loadSegment(indexOf(positionMs), replace = true)
+            loadSegment(indexOf(lastPlayerPositionMs))
         }
     }
 
-    private fun loadSegment(index: Int, replace: Boolean, force: Boolean = false) {
+    private fun loadSegment(index: Int, force: Boolean = false) {
         val session = activeSession ?: return
-        if (index <= 0) return
-        if (totalSegments > 0 && index > totalSegments) return
-        if (!replace && index == currentIndex) return
+        if (!settings.enabled || index <= 0 || (totalSegments > 0 && index > totalSegments)) return
         if (!force && index == loadingIndex && session.segmentJob?.isActive == true) return
-
-        val key = DanmakuSegmentKey(session.content, index)
+        val generation = ++requestGeneration
+        val shield = settings.aiShield
         session.segmentJob?.cancel()
+        session.prefetchJob?.cancel()
+        session.prefetchJob = null
         loadingIndex = index
         session.segmentJob = scope.launch {
-            val segment =
-                try {
-                    repository.segment(key)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    LogHub.w(
-                        TAG,
-                        "segment failed ${sessionLabel(session)} index=$index " +
-                            "accepted=false: ${failure.message}",
-                    )
-                    return@launch
+            try {
+                val previousBoundary = (index - 1L) * segmentSizeMs
+                val nextBoundary = index.toLong() * segmentSizeMs
+                val neighbors =
+                    listOf(index - 1, index + 1).filter {
+                        it > 0 && (totalSegments <= 0 || it <= totalSegments)
+                    }
+                // Only a boundary that cuts a merge window requires its neighbor immediately.
+                val indices =
+                    listOf(index) +
+                        neighbors.filter {
+                            val boundary = if (it < index) previousBoundary else nextBoundary
+                            boundary % DanmakuTimelinePolicy.MERGE_WINDOW_MS != 0L
+                        }
+                val segments = indices.mapNotNull { segmentIndex ->
+                    try {
+                        val segment =
+                            repository.segment(DanmakuSegmentKey(session.content, segmentIndex))
+                        segmentIndex to segment
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        LogHub.w(
+                            TAG,
+                            "segment failed ${sessionLabel(session)} index=$segmentIndex: ${failure.message}",
+                        )
+                        if (segmentIndex == index) throw failure
+                        null
+                    }
                 }
-            if (activeSession !== session) {
-                LogHub.i(
-                    TAG,
-                    "segment discarded ${sessionLabel(session)} index=$index " +
-                        "accepted=false reason=stale-session",
-                )
-                return@launch
-            }
-            if (index != loadingIndex) {
-                LogHub.i(
-                    TAG,
-                    "segment discarded ${sessionLabel(session)} index=$index " +
-                        "accepted=false reason=superseded",
-                )
-                return@launch
-            }
-            if (!force && index == currentIndex) {
+                val startMs = System.nanoTime()
+                val projected =
+                    withContext(processingDispatcher) {
+                        DanmakuTimelinePolicy.project(
+                            segments.flatMap { (_, segment) ->
+                                DanmakuAiShield.filter(segment.items, shield)
+                            },
+                        )
+                    }
+                if (activeSession !== session || generation != requestGeneration) return@launch
+                currentIndex = index
+                loadingIndex = -1
+                currentItems = projected
+                val elapsedMs = (System.nanoTime() - startMs) / 1_000_000L
+                val inputCount = segments.sumOf { it.second.items.size }
                 LogHub.d(
                     TAG,
-                    "segment discarded ${sessionLabel(session)} index=$index " +
-                        "accepted=false reason=duplicate",
+                    "segment accepted ${sessionLabel(session)} index=$index source=$inputCount items=${projected.size} prepare=${elapsedMs}ms",
                 )
-                return@launch
-            }
-            currentIndex = index
-            loadingIndex = -1
-            currentItems = segment.items
-            LogHub.d(
-                TAG,
-                "segment accepted ${sessionLabel(session)} index=$index " +
-                    "items=${segment.items.size} replace=$replace " +
-                    describe(),
-            )
-            if (replace) {
-                renderer.replaceSegment(segment.items, settings.aiShield)
-            } else {
-                renderer.addSegment(segment.items, settings.aiShield)
+                rebuildWindow(lastPlayerPositionMs)
+                session.prefetchJob?.cancel()
+                session.prefetchJob = scope.launch {
+                    for (neighbor in neighbors - indices.toSet()) {
+                        try {
+                            repository.segment(DanmakuSegmentKey(session.content, neighbor))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            LogHub.w(
+                                TAG,
+                                "prefetch failed ${sessionLabel(session)} index=$neighbor: ${failure.message}",
+                            )
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (activeSession === session && generation == requestGeneration) {
+                    loadingIndex = -1
+                    LogHub.w(
+                        TAG,
+                        "window failed ${sessionLabel(session)} index=$index: ${failure.message}",
+                    )
+                }
             }
         }
+    }
+
+    private fun rebuildWindow(positionMs: Long) {
+        if (!settings.enabled) return
+        val start = (positionMs - WINDOW_HISTORY_MS).coerceAtLeast(0L)
+        val end = positionMs + WINDOW_AHEAD_MS
+        renderer.replaceSegment(windowItems(start, end), AiShieldLevel.OFF)
+        submittedThroughMs = end
+        windowRebuiltAtMs = positionMs
+    }
+
+    private fun updateWindow(positionMs: Long) {
+        if (!settings.enabled || submittedThroughMs < 0L) return
+        if (positionMs - windowRebuiltAtMs >= WINDOW_REBUILD_MS) {
+            rebuildWindow(positionMs)
+            return
+        }
+        val end = positionMs + WINDOW_AHEAD_MS
+        if (end > submittedThroughMs) {
+            val items = windowItems(submittedThroughMs + 1, end)
+            if (items.isNotEmpty()) renderer.addSegment(items, AiShieldLevel.OFF)
+            submittedThroughMs = end
+        }
+    }
+
+    private fun windowItems(start: Long, end: Long): List<DanmakuItem> {
+        fun lowerBound(time: Long): Int {
+            var low = 0
+            var high = currentItems.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (currentItems[mid].progressMs.toLong() < time) low = mid + 1 else high = mid
+            }
+            return low
+        }
+        return currentItems.subList(lowerBound(start), lowerBound(end + 1)).toList()
     }
 
     private fun indexOf(positionMs: Long): Int {
@@ -423,6 +519,9 @@ class DanmakuController(
 
     private companion object {
         const val TAG = "DanmakuController"
+        const val WINDOW_HISTORY_MS = 15_000L
+        const val WINDOW_AHEAD_MS = 10_000L
+        const val WINDOW_REBUILD_MS = 30_000L
         const val DEFAULT_SEGMENT_MS = 360_000L
         const val CLOSED_STATE = 1
         const val BUFFERING_PAUSE_DEBOUNCE_MS = 750L

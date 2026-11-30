@@ -5,6 +5,8 @@ import com.roy233.tvcast.feature.danmaku.domain.DanmakuSegmentKey
 import com.roy233.tvcast.feature.danmaku.domain.DmSegment
 import com.roy233.tvcast.feature.danmaku.domain.DmViewInfo
 import com.roy233.tvcast.feature.danmaku.domain.VodDanmakuContent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 弹幕数据缓存。
@@ -15,7 +17,9 @@ class BiliDanmakuRepository(
     private val remote: DanmakuRemote,
 ) : DanmakuRepository {
 
-    private val segmentCache = LinkedHashMap<DanmakuSegmentKey, DmSegment>(8, 0.75f, true)
+    private data class CachedSegment(val segment: DmSegment, val bytes: Long)
+
+    private val segmentCache = LinkedHashMap<DanmakuSegmentKey, CachedSegment>(8, 0.75f, true)
     private val viewCache = LinkedHashMap<VodDanmakuContent, DmViewInfo>(8, 0.75f, true)
 
     /** 读取元数据；已按内容身份缓存则直接返回。 */
@@ -37,13 +41,20 @@ class BiliDanmakuRepository(
     override suspend fun segment(key: DanmakuSegmentKey): DmSegment {
         synchronized(segmentCache) {
             segmentCache[key]?.let {
-                return it
+                return it.segment
             }
         }
         val loaded = remote.fetchSegment(key.content.aid, key.content.cid, key.index)
+        val bytes = withContext(Dispatchers.Default) { estimatedBytes(loaded) }
         synchronized(segmentCache) {
-            segmentCache[key] = loaded
+            segmentCache[key] = CachedSegment(loaded, bytes)
             trim(segmentCache)
+            while (
+                segmentCache.values.sumOf { it.bytes } > MAX_CACHE_BYTES &&
+                    segmentCache.isNotEmpty()
+            ) {
+                segmentCache.remove(segmentCache.keys.first())
+            }
         }
         return loaded
     }
@@ -55,7 +66,12 @@ class BiliDanmakuRepository(
         }
     }
 
+    private fun estimatedBytes(segment: DmSegment): Long =
+        segment.items.sumOf { 128L + 2L * (it.content.length + it.midHash.length) } +
+            segment.aiFlags.size * 48L
+
     private companion object {
         const val MAX_ENTRIES = 4
+        const val MAX_CACHE_BYTES = 16L * 1024 * 1024
     }
 }

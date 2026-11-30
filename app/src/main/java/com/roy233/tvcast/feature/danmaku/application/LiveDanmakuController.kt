@@ -5,6 +5,7 @@ import com.roy233.tvcast.core.diagnostics.LogHub
 import com.roy233.tvcast.feature.danmaku.domain.AiShieldLevel
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuItem
 import com.roy233.tvcast.feature.danmaku.domain.DanmakuSettings
+import com.roy233.tvcast.feature.danmaku.domain.LiveDanmakuBuffer
 import com.roy233.tvcast.feature.danmaku.domain.LiveDanmakuClient
 import com.roy233.tvcast.feature.danmaku.domain.LiveDanmakuClientFactory
 import com.roy233.tvcast.feature.danmaku.domain.MediaClock
@@ -36,7 +37,9 @@ class LiveDanmakuController(
     private var closed = true
     private var paused = false
     private var activeRoomId = -1L
-    private val pending = ArrayList<DanmakuItem>()
+    private val ingress = LiveDanmakuBuffer()
+    private val recent = ArrayDeque<DanmakuItem>()
+    private var lastRebuildMs = 0L
     private var flushJob: Job? = null
     private var diagnosticJob: Job? = null
     private var sessionSerial = 0L
@@ -72,8 +75,10 @@ class LiveDanmakuController(
         sessionSerial++
         activeRoomId = roomId
         closed = false
+        ingress.reset(sessionSerial, settings.enabled)
         paused = false
-        pending.clear()
+        recent.clear()
+        lastRebuildMs = 0L
         flushJob?.cancel()
         flushJob = null
         engine.setLiveTraceRoom(roomId)
@@ -103,7 +108,7 @@ class LiveDanmakuController(
                     LogHub.d(
                         TAG,
                         "status session=$sessionSerial room=$roomId paused=$paused " +
-                            "enabled=${settings.enabled} pending=${pending.size} " +
+                            "enabled=${settings.enabled} recent=${recent.size} " +
                             engine.diagnosticState(),
                     )
                 }
@@ -123,7 +128,8 @@ class LiveDanmakuController(
         flushJob = null
         diagnosticJob?.cancel()
         diagnosticJob = null
-        pending.clear()
+        ingress.reset(sessionSerial, false)
+        recent.clear()
         engine.clear()
         clock.reset()
         engine.setLiveTraceRoom(null)
@@ -140,6 +146,7 @@ class LiveDanmakuController(
             TAG,
             "playing session=$sessionSerial room=$activeRoomId before " + engine.diagnosticState(),
         )
+        if (paused) ingress.reset(sessionSerial, settings.enabled)
         paused = false
         clock.rebase(clock.nowMs())
         engine.resume()
@@ -157,7 +164,9 @@ class LiveDanmakuController(
             "paused session=$sessionSerial room=$activeRoomId before " + engine.diagnosticState(),
         )
         paused = true
-        pending.clear()
+        ingress.reset(sessionSerial, false)
+        flushJob?.cancel()
+        flushJob = null
         clock.pause(clock.nowMs())
         engine.pause()
         LogHub.d(TAG, "paused session=$sessionSerial after " + engine.diagnosticState())
@@ -165,6 +174,15 @@ class LiveDanmakuController(
 
     /** 应用显示设置；直播弹幕无智能云屏蔽，强制按关闭过滤。 */
     fun applySettings(newSettings: DanmakuSettings) {
+        if (settings.enabled != newSettings.enabled) {
+            ingress.reset(sessionSerial, !closed && !paused && newSettings.enabled)
+            flushJob?.cancel()
+            flushJob = null
+            if (!newSettings.enabled) {
+                recent.clear()
+                if (!closed) engine.clear()
+            }
+        }
         settings = newSettings
         engine.applySettings(newSettings)
         LogHub.d(
@@ -180,67 +198,46 @@ class LiveDanmakuController(
     }
 
     private fun onItems(sourceSession: Long, items: List<DanmakuItem>) {
-        if (closed || paused || !settings.enabled) {
-            LogHub.d(
-                TAG,
-                "items dropped at callback source=$sourceSession session=$sessionSerial " +
-                    "room=$activeRoomId count=${items.size} " +
-                    "closed=$closed paused=$paused enabled=${settings.enabled}",
-            )
-            return
-        }
-        // okhttp 回调线程切到主线程，避免与 flush 竞争 pending。
+        val ticket = ingress.offer(sourceSession, items) ?: return
         scope.launch {
-            if (closed || paused || !settings.enabled) {
-                LogHub.d(
-                    TAG,
-                    "items dropped on main source=$sourceSession session=$sessionSerial " +
-                        "room=$activeRoomId count=${items.size} " +
-                        "closed=$closed paused=$paused enabled=${settings.enabled}",
-                )
+            if (closed || paused || !settings.enabled || !ingress.isCurrent(sourceSession, ticket))
                 return@launch
-            }
-            pending += items
-            LogHub.d(
-                TAG,
-                "items queued source=$sourceSession session=$sessionSerial " +
-                    "room=$activeRoomId count=${items.size} " +
-                    "pending=${pending.size} " +
-                    engine.diagnosticState(),
-            )
-            if (flushJob?.isActive != true) {
-                flushJob = scope.launch {
-                    delay(FLUSH_INTERVAL_MS)
-                    flush()
-                }
+            flushJob = scope.launch {
+                delay(FLUSH_INTERVAL_MS)
+                if (
+                    closed ||
+                        paused ||
+                        !settings.enabled ||
+                        !ingress.isCurrent(sourceSession, ticket)
+                )
+                    return@launch
+                flush(sourceSession, ticket)
             }
         }
     }
 
-    private fun flush() {
-        if (closed || paused || pending.isEmpty()) {
-            LogHub.d(
-                TAG,
-                "flush skipped session=$sessionSerial room=$activeRoomId pending=${pending.size} " +
-                    "closed=$closed paused=$paused",
-            )
-            return
+    private fun flush(sourceSession: Long, ticket: Long) {
+        val now = clock.nowMs()
+        val batch =
+            ingress.drain(sourceSession, ticket, now.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        if (batch.isEmpty()) return
+        while (recent.isNotEmpty() && recent.first().progressMs < now - LIVE_HISTORY_MS) recent
+            .removeFirst()
+        recent.addAll(batch)
+        if (now - lastRebuildMs >= LIVE_REBUILD_MS) {
+            engine.replaceSegment(recent.toList(), AiShieldLevel.OFF)
+            lastRebuildMs = now
+        } else {
+            engine.addSegment(batch, AiShieldLevel.OFF)
         }
-        val now = clock.nowMs().toInt()
-        val batch = pending.map { it.copy(progressMs = now) }
-        pending.clear()
-        LogHub.d(
-            TAG,
-            "flush session=$sessionSerial room=$activeRoomId count=${batch.size} itemTime=$now " +
-                engine.diagnosticState(),
-        )
-        engine.addSegment(batch, AiShieldLevel.OFF)
     }
 
     private companion object {
         const val TAG = "LiveDanmakuSession"
         const val DIAGNOSTIC_INTERVAL_MS = 5_000L
         /** 攒批间隔，避免高频弹幕逐条触发 DFM 添加。 */
-        const val FLUSH_INTERVAL_MS = 100L
+        const val FLUSH_INTERVAL_MS = 1_000L
+        const val LIVE_HISTORY_MS = 15_000L
+        const val LIVE_REBUILD_MS = 30_000L
     }
 }
