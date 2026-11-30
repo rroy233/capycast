@@ -38,6 +38,35 @@ class BiliDanmakuRepositoryTest {
         assertSame(first, again)
     }
 
+    @Test
+    fun `preview loading caches and returns the complete segment`() = runBlocking {
+        val loaded = DmSegment(emptyList(), 0, emptyMap())
+        val preview = DmSegment(emptyList(), 1, emptyMap())
+        val remote =
+            object : DanmakuRemote {
+                override suspend fun fetchView(cid: Long) = DmViewInfo(0, 0, SEG_CONFIG, null)
+
+                override suspend fun fetchSegment(aid: Long, cid: Long, segmentIndex: Int) =
+                    error("unexpected reload")
+
+                override suspend fun fetchSegmentWithPreview(
+                    aid: Long,
+                    cid: Long,
+                    segmentIndex: Int,
+                    range: LongRange,
+                    onPreview: suspend (DmSegment) -> Unit,
+                ): DmSegment {
+                    onPreview(preview)
+                    return loaded
+                }
+            }
+        val repo = BiliDanmakuRepository(remote)
+        var received: DmSegment? = null
+        assertSame(loaded, repo.segmentWithPreview(KEY_VIDEO_A, 0L..15_000L) { received = it })
+        assertSame(preview, received)
+        assertSame(loaded, repo.segment(KEY_VIDEO_A))
+    }
+
     private class RecordingRemote : DanmakuRemote {
         /** 按发起顺序记录的 `aid/cid/index`。 */
         val segmentRequests = mutableListOf<String>()

@@ -10,4 +10,12 @@ interface DanmakuRemote {
 
     /** 拉取一个分段。 */
     suspend fun fetchSegment(aid: Long, cid: Long, segmentIndex: Int): DmSegment
+
+    suspend fun fetchSegmentWithPreview(
+        aid: Long,
+        cid: Long,
+        segmentIndex: Int,
+        range: LongRange,
+        onPreview: suspend (DmSegment) -> Unit,
+    ): DmSegment = fetchSegment(aid, cid, segmentIndex)
 }

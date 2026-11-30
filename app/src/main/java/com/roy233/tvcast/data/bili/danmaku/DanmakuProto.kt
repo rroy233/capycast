@@ -36,7 +36,7 @@ object DanmakuProto {
      * @return 解码后的分段。
      * @throws MalformedException 输入非法或超出限制。
      */
-    fun decodeSegment(bytes: ByteArray): DmSegment {
+    fun decodeSegment(bytes: ByteArray, checkCancelled: () -> Unit = {}): DmSegment {
         requireSize(bytes)
         val reader = Reader(bytes)
         val items = ArrayList<DanmakuItem>()
@@ -47,8 +47,9 @@ object DanmakuProto {
             when (tag ushr 3) {
                 1 -> {
                     if (tag and 7 != WIRE_LENGTH) throw MalformedException("elems wire")
-                    items += decodeItem(reader.readBytes())
+                    items += decodeItem(reader.readMessage())
                     if (items.size > MAX_ITEMS) throw MalformedException("too many elems")
+                    if (items.size % CANCELLATION_CHECK_INTERVAL == 0) checkCancelled()
                 }
                 2 -> {
                     if (tag and 7 != WIRE_VARINT) throw MalformedException("state wire")
@@ -56,7 +57,64 @@ object DanmakuProto {
                 }
                 3 -> {
                     if (tag and 7 != WIRE_LENGTH) throw MalformedException("ai_flag wire")
-                    decodeAiFlags(reader.readBytes(), aiFlags)
+                    decodeAiFlags(reader.readMessage(), aiFlags)
+                }
+                else -> reader.skip(tag and 7)
+            }
+        }
+        return DmSegment(items = items, state = state, aiFlags = aiFlags)
+    }
+
+    /** Scan every item but materialize only entries in the requested complete time range. */
+    fun decodeSegmentWindow(
+        bytes: ByteArray,
+        range: LongRange,
+        checkCancelled: () -> Unit = {},
+    ): DmSegment {
+        requireSize(bytes)
+        val reader = Reader(bytes)
+        val items = ArrayList<DanmakuItem>()
+        val aiFlags = HashMap<Long, Int>()
+        var state = 0
+        var count = 0
+        while (reader.hasMore()) {
+            val tag = reader.readTag()
+            when (tag ushr 3) {
+                1 -> {
+                    if (tag and 7 != WIRE_LENGTH) throw MalformedException("elems wire")
+                    if (++count > MAX_ITEMS) throw MalformedException("too many elems")
+                    if (count % CANCELLATION_CHECK_INTERVAL == 0) checkCancelled()
+                    val item = reader.readMessage()
+                    var progress = 0
+                    while (item.hasMore()) {
+                        val field = item.readTag()
+                        when (field ushr 3) {
+                            2 -> progress = readVarintField(item, field, "progress").toInt()
+                            1,
+                            3,
+                            4,
+                            5,
+                            8,
+                            9,
+                            11,
+                            13 -> readVarintField(item, field, "item")
+                            6 -> item.skipString(field, "midHash")
+                            7 -> item.skipString(field, "content")
+                            else -> item.skip(field and 7)
+                        }
+                    }
+                    if (progress.toLong() in range) {
+                        item.rewind()
+                        items += decodeItem(item)
+                    }
+                }
+                2 -> {
+                    if (tag and 7 != WIRE_VARINT) throw MalformedException("state wire")
+                    state = reader.readVarint().toInt()
+                }
+                3 -> {
+                    if (tag and 7 != WIRE_LENGTH) throw MalformedException("ai_flag wire")
+                    decodeAiFlags(reader.readMessage(), aiFlags)
                 }
                 else -> reader.skip(tag and 7)
             }
@@ -87,7 +145,7 @@ object DanmakuProto {
                 }
                 4 -> {
                     if (tag and 7 != WIRE_LENGTH) throw MalformedException("dm_sge wire")
-                    segConfig = decodeSegConfig(reader.readBytes())
+                    segConfig = decodeSegConfig(reader.readMessage())
                 }
                 8 -> {
                     if (tag and 7 != WIRE_VARINT) throw MalformedException("count wire")
@@ -95,7 +153,7 @@ object DanmakuProto {
                 }
                 10 -> {
                     if (tag and 7 != WIRE_LENGTH) throw MalformedException("player_config wire")
-                    playerConfig = decodePlayerConfig(reader.readBytes())
+                    playerConfig = decodePlayerConfig(reader.readMessage())
                 }
                 else -> reader.skip(tag and 7)
             }
@@ -108,8 +166,7 @@ object DanmakuProto {
         )
     }
 
-    private fun decodeItem(bytes: ByteArray): DanmakuItem {
-        val reader = Reader(bytes)
+    private fun decodeItem(reader: Reader): DanmakuItem {
         var id = 0L
         var progress = 0
         var mode = 0
@@ -153,21 +210,19 @@ object DanmakuProto {
         )
     }
 
-    private fun decodeAiFlags(bytes: ByteArray, out: MutableMap<Long, Int>) {
-        val reader = Reader(bytes)
+    private fun decodeAiFlags(reader: Reader, out: MutableMap<Long, Int>) {
         while (reader.hasMore()) {
             val tag = reader.readTag()
             if (tag ushr 3 == 1) {
                 if (tag and 7 != WIRE_LENGTH) throw MalformedException("dm_flags wire")
-                decodeAiFlag(reader.readBytes(), out)
+                decodeAiFlag(reader.readMessage(), out)
             } else {
                 reader.skip(tag and 7)
             }
         }
     }
 
-    private fun decodeAiFlag(bytes: ByteArray, out: MutableMap<Long, Int>) {
-        val reader = Reader(bytes)
+    private fun decodeAiFlag(reader: Reader, out: MutableMap<Long, Int>) {
         var dmid = 0L
         var flag = 0
         while (reader.hasMore()) {
@@ -181,8 +236,7 @@ object DanmakuProto {
         if (dmid != 0L) out[dmid] = flag
     }
 
-    private fun decodeSegConfig(bytes: ByteArray): DmSegConfig {
-        val reader = Reader(bytes)
+    private fun decodeSegConfig(reader: Reader): DmSegConfig {
         var pageSize = 0L
         var total = 0
         while (reader.hasMore()) {
@@ -196,8 +250,7 @@ object DanmakuProto {
         return DmSegConfig(pageSizeMs = pageSize, total = total)
     }
 
-    private fun decodePlayerConfig(bytes: ByteArray): DanmakuPlayerConfig {
-        val reader = Reader(bytes)
+    private fun decodePlayerConfig(reader: Reader): DanmakuPlayerConfig {
         var dmSwitch: Boolean? = null
         var aiSwitch: Boolean? = null
         var aiLevel: Int? = null
@@ -270,12 +323,21 @@ object DanmakuProto {
     private const val WIRE_FIXED64 = 1
     private const val WIRE_LENGTH = 2
     private const val WIRE_FIXED32 = 5
+    private const val CANCELLATION_CHECK_INTERVAL = 128
 
     /** 只读字节游标，所有读取都做边界检查。 */
-    private class Reader(private val bytes: ByteArray) {
-        private var pos = 0
+    private class Reader(
+        private val bytes: ByteArray,
+        private var pos: Int = 0,
+        private val end: Int = bytes.size,
+    ) {
+        private val start = pos
 
-        fun hasMore(): Boolean = pos < bytes.size
+        fun hasMore(): Boolean = pos < end
+
+        fun rewind() {
+            pos = start
+        }
 
         fun readTag(): Int {
             val tag = readVarint()
@@ -288,7 +350,7 @@ object DanmakuProto {
             var result = 0L
             var shift = 0
             while (shift < 64) {
-                if (pos >= bytes.size) throw MalformedException("truncated varint")
+                if (pos >= end) throw MalformedException("truncated varint")
                 val b = bytes[pos++].toInt()
                 result = result or ((b and 0x7F).toLong() shl shift)
                 if (b and 0x80 == 0) return result
@@ -297,27 +359,35 @@ object DanmakuProto {
             throw MalformedException("varint too long")
         }
 
-        fun readBytes(): ByteArray {
+        fun readMessage(): Reader {
             val length = readLength()
-            if (length > bytes.size - pos) throw MalformedException("truncated bytes")
-            val out = bytes.copyOfRange(pos, pos + length)
+            if (length > end - pos) throw MalformedException("truncated bytes")
+            val child = Reader(bytes, pos, pos + length)
             pos += length
-            return out
+            return child
         }
 
         fun readString(tag: Int, name: String): String {
             if (tag and 7 != WIRE_LENGTH) throw MalformedException("$name wire")
             val length = readLength()
             if (length > MAX_STRING_BYTES) throw MalformedException("$name too long: $length")
-            if (length > bytes.size - pos) throw MalformedException("$name truncated")
+            if (length > end - pos) throw MalformedException("$name truncated")
             val value = String(bytes, pos, length, Charsets.UTF_8)
             pos += length
             return value
         }
 
+        fun skipString(tag: Int, name: String) {
+            if (tag and 7 != WIRE_LENGTH) throw MalformedException("$name wire")
+            val length = readLength()
+            if (length > MAX_STRING_BYTES) throw MalformedException("$name too long: $length")
+            if (length > end - pos) throw MalformedException("$name truncated")
+            pos += length
+        }
+
         fun readFloat(tag: Int, name: String): Float {
             if (tag and 7 != WIRE_FIXED32) throw MalformedException("$name wire")
-            if (bytes.size - pos < 4) throw MalformedException("$name truncated")
+            if (end - pos < 4) throw MalformedException("$name truncated")
             val bits =
                 (bytes[pos].toInt() and 0xFF) or
                     ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
@@ -345,7 +415,7 @@ object DanmakuProto {
         }
 
         private fun advance(count: Int) {
-            if (count < 0 || count > bytes.size - pos) throw MalformedException("truncated skip")
+            if (count < 0 || count > end - pos) throw MalformedException("truncated skip")
             pos += count
         }
     }

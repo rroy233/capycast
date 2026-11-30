@@ -121,7 +121,12 @@ internal class BiliHttpClient(
      * @param purpose 请求用途，用于日志区分。
      * @param cookie 登录 Cookie；为空时以游客身份请求。
      */
-    suspend fun getBytesCancellable(url: String, purpose: String, cookie: String): ByteArray {
+    suspend fun getBytesCancellable(
+        url: String,
+        purpose: String,
+        cookie: String,
+        maxBytes: Long = Long.MAX_VALUE,
+    ): ByteArray {
         val auth = if (cookie.isNotEmpty()) "account" else "guest"
         val safeUrl = LogRedaction.url(url)
         val startedAt = SystemClock.elapsedRealtime()
@@ -157,7 +162,7 @@ internal class BiliHttpClient(
                     override fun onResponse(call: Call, response: Response) {
                         val result = runCatching {
                             response.use { resp ->
-                                readBinary(resp, purpose, safeUrl, startedAt)
+                                readBinary(resp, purpose, safeUrl, startedAt, maxBytes)
                             }
                         }
                         result.fold(
@@ -193,8 +198,23 @@ internal class BiliHttpClient(
         purpose: String,
         safeUrl: String,
         startedAt: Long,
+        maxBytes: Long = Long.MAX_VALUE,
     ): ByteArray {
-        val bytes = response.body?.bytes() ?: ByteArray(0)
+        val body = response.body
+        if (body != null && body.contentLength() > maxBytes)
+            throw IOException("response too large ($purpose)")
+        val bytes =
+            body?.source()?.let { source ->
+                val buffer = okio.Buffer()
+                while (true) {
+                    val remaining = maxBytes - buffer.size
+                    val count =
+                        source.read(buffer, if (remaining >= 8192L) 8192L else remaining + 1)
+                    if (count == -1L) break
+                    if (buffer.size > maxBytes) throw IOException("response too large ($purpose)")
+                }
+                buffer.readByteArray()
+            } ?: ByteArray(0)
         val elapsed = SystemClock.elapsedRealtime() - startedAt
         if (!response.isSuccessful) {
             val preview = String(bytes, Charsets.UTF_8).take(400)
