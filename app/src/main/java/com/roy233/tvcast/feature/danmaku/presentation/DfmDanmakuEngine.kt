@@ -129,7 +129,10 @@ class DfmDanmakuEngine(
                 }
 
                 override fun danmakuShown(danmaku: BaseDanmaku) {
-                    shownTotal.incrementAndGet()
+                    val shown = shownTotal.incrementAndGet()
+                    if (shown == 1L) {
+                        LogHub.d(TAG, "first shown itemTime=${danmaku.time} clock=${clock.nowMs()}")
+                    }
                     if (liveTraceRoomId != null) {
                         lastShownTimeMs = danmaku.time
                         val count = liveShownCount.incrementAndGet()

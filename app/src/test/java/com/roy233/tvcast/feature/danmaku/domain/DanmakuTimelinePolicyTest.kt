@@ -1,6 +1,9 @@
 package com.roy233.tvcast.feature.danmaku.domain
 
+import java.util.concurrent.CancellationException
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class DanmakuTimelinePolicyTest {
@@ -37,6 +40,12 @@ class DanmakuTimelinePolicyTest {
     }
 
     @Test
+    fun `equal priority and identifiers retain stable input order`() {
+        val input = List(12) { item(1, 1_000, "text$it", 5) }
+        assertEquals(input.take(8), DanmakuTimelinePolicy.project(input))
+    }
+
+    @Test
     fun `large segment remains bounded per second regardless of input order`() {
         val input =
             (0L until 18_000L).map { id ->
@@ -48,10 +57,67 @@ class DanmakuTimelinePolicyTest {
     }
 
     @Test
+    fun `optimized projection matches stable reference across varied inputs`() {
+        val random = Random(8675309)
+        repeat(100) {
+            val input =
+                List(500) { index ->
+                    item(
+                            id = random.nextInt(30).toLong(),
+                            time = random.nextInt(-1, 45_000),
+                            text = "text${random.nextInt(15)}",
+                            weight = random.nextInt(-1, 12),
+                        )
+                        .copy(fontSize = index)
+                }
+            val grouped =
+                input
+                    .sortedWith(compareBy<DanmakuItem> { it.progressMs }.thenBy { it.id })
+                    .filter { it.progressMs >= 0 }
+                    .groupBy {
+                        it.progressMs.toLong() / DanmakuTimelinePolicy.MERGE_WINDOW_MS to it.content
+                    }
+            val expected =
+                grouped.values
+                    .map { group ->
+                        if (group.size == 1) group.first()
+                        else group.first().copy(content = "${group.first().content} x${group.size}")
+                    }
+                    .groupBy { it.progressMs / 1_000 }
+                    .values
+                    .flatMap { second ->
+                        second
+                            .sortedWith(
+                                compareByDescending<DanmakuItem> { it.weight }
+                                    .thenBy { it.progressMs }
+                                    .thenBy { it.id },
+                            )
+                            .take(DanmakuTimelinePolicy.MAX_PER_SECOND)
+                    }
+                    .sortedWith(compareBy<DanmakuItem> { it.progressMs }.thenBy { it.id })
+            assertEquals(expected, DanmakuTimelinePolicy.project(input))
+        }
+    }
+
+    @Test
     fun `adjacent segment entries share a merge window`() {
         val result =
             DanmakuTimelinePolicy.project(listOf(item(1, 14_000, "same"), item(2, 14_500, "same")))
         assertEquals(listOf("same x2"), result.map { it.content })
+    }
+
+    @Test
+    fun `window projection keeps complete merge buckets and matches full projection`() {
+        val input =
+            listOf(
+                item(1, 100, "same"),
+                item(2, 14_999, "same"),
+                item(3, 15_000, "other"),
+                item(4, 29_999, "other"),
+                item(5, 30_000, "later"),
+            )
+        val expected = DanmakuTimelinePolicy.project(input).filter { it.progressMs < 30_000 }
+        assertEquals(expected, DanmakuTimelinePolicy.projectWindow(input, 9_000, 16_000))
     }
 
     @Test
@@ -82,5 +148,14 @@ class DanmakuTimelinePolicyTest {
         val newTicket = buffer.offer(1, listOf(item(2, 0, "new")))!!
         assertEquals(emptyList<DanmakuItem>(), buffer.drain(1, oldTicket, 0))
         assertEquals(listOf("new"), buffer.drain(1, newTicket, 0).map { it.content })
+    }
+
+    @Test
+    fun `projection checks cancellation before processing`() {
+        assertThrows(CancellationException::class.java) {
+            DanmakuTimelinePolicy.project(listOf(item(1, 0, "one"))) {
+                throw CancellationException()
+            }
+        }
     }
 }

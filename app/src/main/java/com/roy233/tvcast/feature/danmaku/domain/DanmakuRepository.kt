@@ -7,4 +7,11 @@ interface DanmakuRepository {
 
     /** 读取分段；已按内容身份与段号缓存则直接返回。 */
     suspend fun segment(key: DanmakuSegmentKey): DmSegment
+
+    /** May emit an early complete time range before returning the full segment. */
+    suspend fun segmentWithPreview(
+        key: DanmakuSegmentKey,
+        range: LongRange,
+        onPreview: suspend (DmSegment) -> Unit,
+    ): DmSegment = segment(key)
 }

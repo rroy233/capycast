@@ -45,6 +45,33 @@ class BiliDanmakuRepository(
             }
         }
         val loaded = remote.fetchSegment(key.content.aid, key.content.cid, key.index)
+        cacheSegment(key, loaded)
+        return loaded
+    }
+
+    override suspend fun segmentWithPreview(
+        key: DanmakuSegmentKey,
+        range: LongRange,
+        onPreview: suspend (DmSegment) -> Unit,
+    ): DmSegment {
+        synchronized(segmentCache) {
+            segmentCache[key]?.let {
+                return it.segment
+            }
+        }
+        val loaded =
+            remote.fetchSegmentWithPreview(
+                key.content.aid,
+                key.content.cid,
+                key.index,
+                range,
+                onPreview,
+            )
+        cacheSegment(key, loaded)
+        return loaded
+    }
+
+    private suspend fun cacheSegment(key: DanmakuSegmentKey, loaded: DmSegment) {
         val bytes = withContext(Dispatchers.Default) { estimatedBytes(loaded) }
         synchronized(segmentCache) {
             segmentCache[key] = CachedSegment(loaded, bytes)
@@ -56,7 +83,6 @@ class BiliDanmakuRepository(
                 segmentCache.remove(segmentCache.keys.first())
             }
         }
-        return loaded
     }
 
     private fun <K, V> trim(cache: LinkedHashMap<K, V>) {
