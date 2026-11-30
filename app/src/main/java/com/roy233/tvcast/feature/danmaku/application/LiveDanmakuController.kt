@@ -38,8 +38,6 @@ class LiveDanmakuController(
     private var paused = false
     private var activeRoomId = -1L
     private val ingress = LiveDanmakuBuffer()
-    private val recent = ArrayDeque<DanmakuItem>()
-    private var lastRebuildMs = 0L
     private var flushJob: Job? = null
     private var diagnosticJob: Job? = null
     private var sessionSerial = 0L
@@ -77,8 +75,6 @@ class LiveDanmakuController(
         closed = false
         ingress.reset(sessionSerial, settings.enabled)
         paused = false
-        recent.clear()
-        lastRebuildMs = 0L
         flushJob?.cancel()
         flushJob = null
         engine.setLiveTraceRoom(roomId)
@@ -108,7 +104,7 @@ class LiveDanmakuController(
                     LogHub.d(
                         TAG,
                         "status session=$sessionSerial room=$roomId paused=$paused " +
-                            "enabled=${settings.enabled} recent=${recent.size} " +
+                            "enabled=${settings.enabled} " +
                             engine.diagnosticState(),
                     )
                 }
@@ -129,7 +125,6 @@ class LiveDanmakuController(
         diagnosticJob?.cancel()
         diagnosticJob = null
         ingress.reset(sessionSerial, false)
-        recent.clear()
         engine.clear()
         clock.reset()
         engine.setLiveTraceRoom(null)
@@ -179,7 +174,6 @@ class LiveDanmakuController(
             flushJob?.cancel()
             flushJob = null
             if (!newSettings.enabled) {
-                recent.clear()
                 if (!closed) engine.clear()
             }
         }
@@ -221,15 +215,7 @@ class LiveDanmakuController(
         val batch =
             ingress.drain(sourceSession, ticket, now.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
         if (batch.isEmpty()) return
-        while (recent.isNotEmpty() && recent.first().progressMs < now - LIVE_HISTORY_MS) recent
-            .removeFirst()
-        recent.addAll(batch)
-        if (now - lastRebuildMs >= LIVE_REBUILD_MS) {
-            engine.replaceSegment(recent.toList(), AiShieldLevel.OFF)
-            lastRebuildMs = now
-        } else {
-            engine.addSegment(batch, AiShieldLevel.OFF)
-        }
+        engine.addSegment(batch, AiShieldLevel.OFF)
     }
 
     private companion object {
@@ -237,7 +223,5 @@ class LiveDanmakuController(
         const val DIAGNOSTIC_INTERVAL_MS = 5_000L
         /** 攒批间隔，避免高频弹幕逐条触发 DFM 添加。 */
         const val FLUSH_INTERVAL_MS = 1_000L
-        const val LIVE_HISTORY_MS = 15_000L
-        const val LIVE_REBUILD_MS = 30_000L
     }
 }

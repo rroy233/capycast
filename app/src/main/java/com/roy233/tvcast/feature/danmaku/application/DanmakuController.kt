@@ -70,8 +70,8 @@ class DanmakuController(
     private var totalSegments = 0
     private var currentIndex = -1
     private var currentItems: List<DanmakuItem> = emptyList()
+    private var currentIncludesNext = false
     private var submittedThroughMs = -1L
-    private var windowRebuiltAtMs = 0L
     private var requestGeneration = 0L
     private var seekRevision = 0L
     private var settings = DanmakuSettings()
@@ -513,6 +513,9 @@ class DanmakuController(
         )
             return
         if (!force && index == loadingIndex && session.segmentJob?.isActive == true) return
+        val continuing = !force && currentIndex > 0 && index == currentIndex + 1
+        val boundary = (index - 1L) * segmentSizeMs
+        val overlapSubmitted = currentIncludesNext
         val generation = ++requestGeneration
         val shield = settings.aiShield
         session.segmentJob?.cancel()
@@ -532,11 +535,18 @@ class DanmakuController(
             loadingIndex = -1
             currentIndex = index
             currentItems = cached
+            currentIncludesNext = index.toLong() * segmentSizeMs %
+                DanmakuTimelinePolicy.MERGE_WINDOW_MS != 0L &&
+                (totalSegments <= 0 || index < totalSegments)
             LogHub.d(
                 TAG,
                 "prepared cache hit ${sessionLabel(session)} index=$index items=${cached.size}",
             )
-            rebuildWindow(lastPlayerPositionMs)
+            if (continuing) {
+                appendSegmentWindow(boundary, overlapSubmitted)
+            } else {
+                rebuildWindow(lastPlayerPositionMs)
+            }
             return
         }
         loadingIndex = index
@@ -639,7 +649,11 @@ class DanmakuController(
                                 lastPlayerPositionMs + WINDOW_AHEAD_MS <= priorityLastBucketEnd
                         if (accepted) {
                             currentItems = priority
-                            rebuildWindow(lastPlayerPositionMs)
+                            if (continuing) {
+                                appendSegmentWindow(boundary, overlapSubmitted)
+                            } else {
+                                rebuildWindow(lastPlayerPositionMs)
+                            }
                             LogHub.d(
                                 TAG,
                                 "priority ready ${sessionLabel(session)} index=$index items=${priority.size} " +
@@ -657,6 +671,7 @@ class DanmakuController(
                 currentIndex = index
                 loadingIndex = -1
                 currentItems = projected
+                currentIncludesNext = segments.any { it.first == index + 1 }
                 if (segments.size == indices.size) {
                     session.prepared[preparedKey] = projected
                     while (session.prepared.size > MAX_PREPARED_WINDOWS) {
@@ -676,6 +691,8 @@ class DanmakuController(
                             priorityHistoryMs
                 ) {
                     updateWindow(lastPlayerPositionMs)
+                } else if (continuing) {
+                    appendSegmentWindow(boundary, overlapSubmitted)
                 } else {
                     rebuildWindow(lastPlayerPositionMs)
                 }
@@ -722,15 +739,29 @@ class DanmakuController(
             }
         renderer.replaceSegment(active, AiShieldLevel.OFF)
         submittedThroughMs = end
-        windowRebuiltAtMs = positionMs
+    }
+
+    private fun appendSegmentWindow(boundary: Long, overlapSubmitted: Boolean) {
+        val history = maxOf((settings.durationSec * 1_000).toLong(), FIXED_DURATION_MS)
+        val start =
+            if (overlapSubmitted) submittedThroughMs + 1
+            else maxOf(boundary, lastPlayerPositionMs - history)
+        val end = lastPlayerPositionMs + WINDOW_AHEAD_MS
+        if (start <= end) {
+            val items =
+                windowItems(start, end).filter {
+                    val duration =
+                        if (it.mode == 4 || it.mode == 5) FIXED_DURATION_MS
+                        else (settings.durationSec * 1_000).toLong()
+                    it.progressMs.toLong() + duration > lastPlayerPositionMs
+                }
+            if (items.isNotEmpty()) renderer.addSegment(items, AiShieldLevel.OFF)
+        }
+        submittedThroughMs = maxOf(submittedThroughMs, end)
     }
 
     private fun updateWindow(positionMs: Long) {
         if (!settings.enabled || submittedThroughMs < 0L) return
-        if (positionMs - windowRebuiltAtMs >= WINDOW_REBUILD_MS) {
-            rebuildWindow(positionMs)
-            return
-        }
         val end = positionMs + WINDOW_AHEAD_MS
         if (end > submittedThroughMs) {
             val items = windowItems(submittedThroughMs + 1, end)
@@ -794,7 +825,6 @@ class DanmakuController(
         const val MAX_PREPARED_WINDOWS = 3
         const val WINDOW_AHEAD_MS = 10_000L
         const val PREVIEW_GRACE_MS = 15_000L
-        const val WINDOW_REBUILD_MS = 30_000L
         const val DEFAULT_SEGMENT_MS = 360_000L
         const val CLOSED_STATE = 1
         const val BUFFERING_PAUSE_DEBOUNCE_MS = 750L

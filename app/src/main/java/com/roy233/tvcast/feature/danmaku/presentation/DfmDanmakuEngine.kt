@@ -23,7 +23,6 @@ import master.flame.danmaku.danmaku.model.IDisplayer
 import master.flame.danmaku.danmaku.model.L2RDanmaku
 import master.flame.danmaku.danmaku.model.R2LDanmaku
 import master.flame.danmaku.danmaku.model.android.DanmakuContext
-import master.flame.danmaku.danmaku.model.android.Danmakus
 import master.flame.danmaku.danmaku.parser.BaseDanmakuParser
 import master.flame.danmaku.danmaku.util.DanmakuUtils
 import master.flame.danmaku.ui.widget.DanmakuView
@@ -186,7 +185,7 @@ class DfmDanmakuEngine(
             LogHub.i(TAG, "prepare skip prepared=$prepared size=${view.width}x${view.height}")
             return
         }
-        val parser = ListDanmakuParser(emptyList()).apply { setTimer(mediaTimer) }
+        val parser = ListDanmakuParser(clock).apply { setTimer(mediaTimer) }
         view.prepare(parser, danmakuContext)
         prepared = true
         LogHub.i(
@@ -421,14 +420,10 @@ class DfmDanmakuEngine(
         return red * 0.299f + green * 0.587f + blue * 0.114f > 186f
     }
 
-    private class ListDanmakuParser(
-        private val items: List<BaseDanmaku>,
-    ) : BaseDanmakuParser() {
+    private class ListDanmakuParser(private val clock: MediaClock) : BaseDanmakuParser() {
 
         override fun parse(): IDanmakus {
-            val result = Danmakus(IDanmakus.ST_BY_TIME)
-            items.forEach { result.addItem(it) }
-            return result
+            return RollingDanmakus(clock::nowMs)
         }
     }
 

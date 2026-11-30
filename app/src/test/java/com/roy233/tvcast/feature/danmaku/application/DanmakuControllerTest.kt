@@ -40,6 +40,56 @@ class DanmakuControllerTest {
     }
 
     @Test
+    fun `normal playback and segment transitions never replace the screen`() = runBlocking {
+        controller.open(VIDEO_B, 1_500_000L, 0L)
+        val replacements = renderer.replacements
+
+        controller.onPlayerTime(30_000L)
+        controller.onPlayerTime(60_000L)
+        controller.onPlayerTime(359_000L)
+        controller.onPlayerTime(360_000L)
+
+        assertEquals(replacements, renderer.replacements)
+        assertEquals("2/22/2", renderer.lastBatch().single())
+        controller.onSeek(360_001L)
+        assertEquals(replacements + 1, renderer.replacements)
+    }
+
+    @Test
+    fun `segment transition fills overlap when the earlier neighbor fetch failed`() = runBlocking {
+        var nextRequests = 0
+        val repo =
+            object : DanmakuRepository {
+                override suspend fun view(content: VodDanmakuContent) =
+                    DmViewInfo(
+                        state = 0,
+                        count = 0,
+                        segConfig = DmSegConfig(pageSizeMs = 360_001L, total = 2),
+                        playerConfig = null,
+                    )
+
+                override suspend fun segment(key: DanmakuSegmentKey): DmSegment {
+                    if (key.index == 2 && ++nextRequests == 1) error("neighbor unavailable")
+                    return segmentOf(key).let { segment ->
+                        if (key.index == 2) {
+                            segment.copy(items = segment.items.map { it.copy(progressMs = 360_001) })
+                        } else segment
+                    }
+                }
+            }
+        val output = RecordingRenderer()
+        val subject = DanmakuController(scope, output, MediaClock(), repo, Dispatchers.Unconfined)
+        subject.open(VIDEO_B, 1_000_000L, 0L)
+        val replacements = output.replacements
+
+        subject.onPlayerTime(360_000L)
+        subject.onPlayerTime(360_001L)
+
+        assertEquals(replacements, output.replacements)
+        assertEquals("2/22/2", output.lastBatch().single())
+    }
+
+    @Test
     fun `open aligns the renderer timeline to the start position`() = runBlocking {
         controller.open(VIDEO_A, DURATION_MS, 12_000L)
 
@@ -383,6 +433,7 @@ class DanmakuControllerTest {
 
     /** 记录渲染器收到的分段内容。 */
     private class RecordingRenderer : DanmakuRenderer {
+        var replacements = 0
         private val segments = mutableListOf<List<String>>()
 
         /** 渲染器收到的时间轴定位请求。 */
@@ -400,6 +451,7 @@ class DanmakuControllerTest {
         override fun applySettings(newSettings: DanmakuSettings) = Unit
 
         override fun replaceSegment(items: List<DanmakuItem>, level: AiShieldLevel) {
+            replacements++
             segments += items.map { it.content }
         }
 
