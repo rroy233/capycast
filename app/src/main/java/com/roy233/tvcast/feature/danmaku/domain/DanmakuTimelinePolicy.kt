@@ -1,5 +1,6 @@
 package com.roy233.tvcast.feature.danmaku.domain
 
+import java.util.Collections
 import java.util.PriorityQueue
 
 /** Deterministic projection of source comments onto a bounded display timeline. */
@@ -16,6 +17,7 @@ object DanmakuTimelinePolicy {
             .thenBy { it.first.progressMs }
             .thenBy { it.first.id }
             .thenBy { it.sourceOrder }
+    private val worstFirstOrder = Collections.reverseOrder(priorityOrder)
 
     /** Project whole merge buckets that overlap a requested media-time range. */
     fun projectWindow(
@@ -73,7 +75,7 @@ object DanmakuTimelinePolicy {
                 val second = group.first.progressMs / 1_000
                 val best =
                     seconds.getOrPut(second) {
-                        PriorityQueue(MAX_PER_SECOND, priorityOrder.reversed())
+                        PriorityQueue(MAX_PER_SECOND, worstFirstOrder)
                     }
                 if (best.size < MAX_PER_SECOND) {
                     best.add(group)

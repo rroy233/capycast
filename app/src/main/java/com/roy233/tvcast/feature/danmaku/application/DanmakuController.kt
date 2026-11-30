@@ -535,9 +535,9 @@ class DanmakuController(
             loadingIndex = -1
             currentIndex = index
             currentItems = cached
-            currentIncludesNext = index.toLong() * segmentSizeMs %
-                DanmakuTimelinePolicy.MERGE_WINDOW_MS != 0L &&
-                (totalSegments <= 0 || index < totalSegments)
+            currentIncludesNext =
+                index.toLong() * segmentSizeMs % DanmakuTimelinePolicy.MERGE_WINDOW_MS != 0L &&
+                    (totalSegments <= 0 || index < totalSegments)
             LogHub.d(
                 TAG,
                 "prepared cache hit ${sessionLabel(session)} index=$index items=${cached.size}",

@@ -72,7 +72,9 @@ class DanmakuControllerTest {
                     if (key.index == 2 && ++nextRequests == 1) error("neighbor unavailable")
                     return segmentOf(key).let { segment ->
                         if (key.index == 2) {
-                            segment.copy(items = segment.items.map { it.copy(progressMs = 360_001) })
+                            segment.copy(
+                                items = segment.items.map { it.copy(progressMs = 360_001) },
+                            )
                         } else segment
                     }
                 }

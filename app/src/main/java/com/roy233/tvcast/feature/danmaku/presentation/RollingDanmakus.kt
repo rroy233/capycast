@@ -6,7 +6,8 @@ import master.flame.danmaku.danmaku.model.IDanmakus
 import master.flame.danmaku.danmaku.model.android.Danmakus
 
 /** The DFM draw task owns this collection and calls addItem while holding its draw lock. */
-internal class RollingDanmakus private constructor(
+internal class RollingDanmakus
+private constructor(
     private val nowMs: () -> Long,
     private val order: StableTimeComparator,
 ) : Danmakus(IDanmakus.ST_BY_TIME, false, order) {
